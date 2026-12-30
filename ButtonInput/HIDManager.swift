@@ -68,8 +68,14 @@ final class HIDManager {
     /// Phase 2 will flip this on; Phase 1 leaves it off.
     var dumpRawReports: Bool = false
 
+    /// Called synchronously as soon as a Siri Remote media key (Volume +,
+    /// Volume −, Play/Pause) goes down or up, so `MediaKeyTap` can scope
+    /// suppression exclusively to the remote without affecting Mac keyboards.
+    var onMediaKeyStateChange: ((MediaKeyTap.Key, Bool) -> Void)?
+
     private let manager: IOHIDManager
     private let onEvent: (HIDEvent) -> Void
+    private var isStarted = false
 
     /// Per-device buffers must outlive the device subscription.
     private var perDevice: [DeviceKey: PerDevice] = [:]
@@ -90,6 +96,7 @@ final class HIDManager {
         let maxFeatureReportSize: Int
         let reportBuffer: UnsafeMutablePointer<UInt8>
         let reportBufferSize: Int
+        var isSeized: Bool = false
         init(device: IOHIDDevice, productID: Int, usagePage: Int, usage: Int,
              maxFeatureReportSize: Int, bufferSize: Int) {
             self.device = device
@@ -152,9 +159,26 @@ final class HIDManager {
         guard result == kIOReturnSuccess || result == kIOReturnNotPermitted else {
             throw HIDManagerError.openFailed(result)
         }
+        isStarted = true
         if result == kIOReturnNotPermitted {
             onEvent(HIDEvent(kind: .connected, text: "some interfaces need Input Monitoring (System Settings → Privacy & Security)"))
         }
+    }
+
+    func stop() {
+        guard isStarted else { return }
+        isStarted = false
+        for entry in perDevice.values where entry.isSeized {
+            IOHIDDeviceClose(entry.device, IOOptionBits(kIOHIDOptionsTypeNone))
+            entry.isSeized = false
+        }
+        perDevice.removeAll()
+        IOHIDManagerUnscheduleFromRunLoop(manager, CFRunLoopGetMain(), CFRunLoopMode.commonModes.rawValue)
+        IOHIDManagerClose(manager, IOOptionBits(kIOHIDOptionsTypeNone))
+    }
+
+    deinit {
+        stop()
     }
 
     /// Asks the connected remote to start streaming its microphone, the
@@ -265,6 +289,19 @@ final class HIDManager {
         )
         perDevice[DeviceKey(device)] = entry
 
+        // Exclusively seize ONLY the Siri Remote's Consumer Control interface
+        // (page 0x000C, usage 0x01) so macOS does not act on its Volume/Play
+        // reports while leaving Mac keyboards completely unaffected.
+        if usagePage == 0x000C && usage == 0x01 {
+            let seizeStatus = IOHIDDeviceOpen(device, IOOptionBits(kIOHIDOptionsTypeSeizeDevice))
+            if seizeStatus == kIOReturnSuccess {
+                entry.isSeized = true
+                onEvent(HIDEvent(kind: .connected, text: "Seized \(model) Consumer HID exclusively (remote media keys blocked without affecting Mac keyboard)"))
+            } else {
+                onEvent(HIDEvent(kind: .connected, text: String(format: "Consumer HID seize unavailable (0x%08X); using remote-scoped MediaKeyTap", UInt32(bitPattern: seizeStatus))))
+            }
+        }
+
         // Parsed HID values (Consumer-page buttons, generic-desktop axes).
         IOHIDDeviceRegisterInputValueCallback(device, { ctx, _, _, value in
             guard let ctx else { return }
@@ -312,6 +349,18 @@ final class HIDManager {
                 return
             default:
                 break
+            }
+        }
+
+        // Notify MediaKeyTap synchronously before any async dispatch so that
+        // fallback suppression knows this media key came from the Siri Remote.
+        if usagePage == 0x0C {
+            let isDown = intValue > 0
+            switch usage {
+            case 0x00E9: onMediaKeyStateChange?(.volumeUp, isDown)
+            case 0x00EA: onMediaKeyStateChange?(.volumeDown, isDown)
+            case 0x00CD, 0x00B0, 0x00B1: onMediaKeyStateChange?(.playPause, isDown)
+            default: break
             }
         }
 

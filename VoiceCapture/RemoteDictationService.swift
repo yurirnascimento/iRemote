@@ -16,6 +16,7 @@ enum RemoteListenerEvent {
     case recording
     case transcribing
     case result(RemoteDictationResult)
+    case noSpeech(String)
     case failed(String)
     case stopped
     case remoteButton(code: UInt8)
@@ -150,38 +151,14 @@ final class RemoteDictationService {
     let projectRoot: String
     let packetLoggerPath: String
     let scriptPath: String
-    let whisperCLIPath: String
-    /// Mutable so the user can switch active models at runtime via
-    /// `ModelManagerWindowController` without restarting the app. The
-    /// next `transcribe(...)` call picks up the new path
-    /// automatically — whisper-cli loads the model fresh on each
-    /// invocation, so there is no in-memory state to invalidate.
-    private(set) var whisperModelPath: String
-    private(set) var language: String
-
-    /// Initial-prompt text fed to whisper-cli. Three-part design that
-    /// substantially improves transcription quality for Mandarin and
-    /// mixed Mandarin/English audio:
-    ///
-    /// 1. Comma-heavy Mandarin run-on sentence — biases the decoder
-    ///    toward inserting full-width commas at clause boundaries
-    ///    and a full-width period at the end.
-    /// 2. Explicit Mandarin punctuation vocabulary — primes the
-    ///    decoder to recognise the spoken names of punctuation marks
-    ///    (`comma`, `period`, `question mark`, etc.) instead of
-    ///    falling into homophone gibberish that some Whisper sizes
-    ///    are prone to.
-    /// 3. English tail — keeps mixed-language audio well-punctuated;
-    ///    the English half doesn't need help because Whisper handles
-    ///    English punctuation natively.
-    ///
-    /// The Mandarin sentences below are *functional* — removing them
-    /// would noticeably degrade Chinese transcription quality. They
-    /// are intentionally retained.
-    fileprivate static let punctuationPrompt =
-        "你好，我叫小王，今天天气很好，我打算去公园散步，顺便买点水果，回家做饭。" +
-        "逗号、句号、问号、感叹号、顿号、冒号都是标点符号。" +
-        "Hello, my name is Sam, and the weather is great."
+    let hexCLIPath: String
+    /// Optional model ID override passed to `hex transcribe --model`.
+    /// When `nil` (the default), Hex uses whatever model is currently
+    /// selected in the Hex app.
+    let hexModel: String?
+    /// Optional language override passed to `hex transcribe --language`.
+    /// When `nil` (the default), Hex uses its saved language setting.
+    let language: String?
 
     private let launchDaemonLabel = "com.iremote.packetlogger"
     private let launchDaemonPlistPath = "/Library/LaunchDaemons/com.iremote.packetlogger.plist"
@@ -234,14 +211,14 @@ final class RemoteDictationService {
             ?? Self.locatePacketLogger()
         self.scriptPath = env["IREMOTE_REMOTE_DICTATE_SCRIPT"]
             ?? "\(self.projectRoot)/Tools/remote-dictate-once.sh"
-        self.whisperCLIPath = env["IREMOTE_WHISPER_CLI"]
-            ?? Self.locateWhisperCLI()
-        // Active-model resolution order: IREMOTE_WHISPER_MODEL env
-        // override → UserDefaults selection (set by the model
-        // manager) → built-in default ggml-small.bin.
-        self.whisperModelPath = WhisperModelStore.activeModelPath()
-        self.language = env["IREMOTE_WHISPER_LANG"]
-            ?? (Self.isEnglishOnlyModel(self.whisperModelPath) ? "en" : "auto")
+        self.hexCLIPath = env["IREMOTE_HEX_CLI"]
+            ?? Self.locateHexCLI()
+        self.hexModel = env["IREMOTE_HEX_MODEL"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .nonEmpty
+        self.language = env["IREMOTE_HEX_LANG"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .nonEmpty
     }
 
     /// Where the bundled Tools/ scripts live for the running app.
@@ -249,14 +226,19 @@ final class RemoteDictationService {
     /// sources are bundled in there at `Resources/Tools/`. The
     /// existing string formatting (`"\(projectRoot)/Tools/..."`)
     /// just appends from there, so we hand back the resource path
-    /// minus a trailing slash. Falls back to the current directory
-    /// for the rare case of running unbundled with no env var set.
+    /// minus a trailing slash. Falls back to `./Resources` or the
+    /// current directory for unbundled runs with no env var set.
     private static func bundledProjectRoot() -> String {
+        let fm = FileManager.default
         if let resourceURL = Bundle.main.resourceURL,
-           FileManager.default.fileExists(atPath: resourceURL.appendingPathComponent("Tools").path) {
+           fm.fileExists(atPath: resourceURL.appendingPathComponent("Tools").path) {
             return resourceURL.path
         }
-        return FileManager.default.currentDirectoryPath
+        let cwd = fm.currentDirectoryPath
+        if fm.fileExists(atPath: "\(cwd)/Resources/Tools") {
+            return "\(cwd)/Resources"
+        }
+        return cwd
     }
 
     /// PacketLogger ships with Apple's "Additional Tools for Xcode"
@@ -283,35 +265,46 @@ final class RemoteDictationService {
         return candidates[0]
     }
 
-    /// whisper-cli is the `whisper.cpp` command-line tool, typically
-    /// installed via Homebrew. Check both the Apple Silicon and the
-    /// Intel Homebrew prefixes plus `/usr/local/bin` for non-Homebrew
-    /// installs.
-    private static func locateWhisperCLI() -> String {
+    /// Locates the Hex CLI binary. Checks Homebrew/local symlinks first,
+    /// then falls back directly to the binary bundled inside Hex.app so
+    /// iRemote works even if `hex` isn't symlinked into PATH.
+    private static func locateHexCLI() -> String {
         let fm = FileManager.default
+        let home = NSHomeDirectory()
         let candidates = [
-            "/opt/homebrew/bin/whisper-cli",  // Homebrew on Apple Silicon
-            "/usr/local/bin/whisper-cli",     // Homebrew on Intel + manual installs
+            "/opt/homebrew/bin/hex",
+            "/usr/local/bin/hex",
+            "\(home)/.local/bin/hex",
+            "/Applications/Hex.app/Contents/MacOS/hex",
+            "\(home)/Applications/Hex.app/Contents/MacOS/hex",
         ]
         for path in candidates where fm.isExecutableFile(atPath: path) {
             return path
         }
-        return candidates[0]
+        return "/Applications/Hex.app/Contents/MacOS/hex"
     }
 
-    /// Switches the active model at runtime. Called by AppDelegate
-    /// when the model manager hands back a new filename. Updates the
-    /// path used by subsequent `whisper-cli` invocations and re-derives
-    /// the language hint from the filename (English-only models pin
-    /// language to `en`; everything else stays on `auto`).
-    func setActiveModel(filename: String) {
-        let path = (WhisperModelStore.cacheDirectoryPath as NSString)
-            .appendingPathComponent(filename)
-        whisperModelPath = path
-        let env = ProcessInfo.processInfo.environment
-        language = env["IREMOTE_WHISPER_LANG"]
-            ?? (Self.isEnglishOnlyModel(path) ? "en" : "auto")
-        WhisperModelStore.setActiveModelFilename(filename)
+    /// Opens Hex's Settings window directly to the transcription model
+    /// picker. Starts Hex first if it isn't currently running (exit 3).
+    func openHexModels() async throws {
+        let hexCLIPath = self.hexCLIPath
+        guard FileManager.default.isExecutableFile(atPath: hexCLIPath) else {
+            throw RemoteDictationServiceError.missingTool("Hex CLI not found at \(hexCLIPath)")
+        }
+
+        try await Task.detached(priority: .userInitiated) {
+            let first = try Self.runExecutableResult(hexCLIPath, arguments: ["window", "show", "models"])
+            if first.status == 0 {
+                return
+            }
+            if first.status == 3 {
+                _ = try Self.runExecutable(hexCLIPath, arguments: ["start"])
+                _ = try Self.runExecutable(hexCLIPath, arguments: ["window", "show", "models"])
+                return
+            }
+            let detail = [first.stdout, first.stderr].filter { !$0.isEmpty }.joined(separator: "\n")
+            throw RemoteDictationServiceError.failed(detail.isEmpty ? "hex window show models failed (exit \(first.status))" : detail)
+        }.value
     }
 
     var readinessLines: [String] {
@@ -321,18 +314,17 @@ final class RemoteDictationService {
         lines.append(fm.isExecutableFile(atPath: packetLoggerPath)
                      ? "Remote capture: PacketLogger ready"
                      : "Remote capture: PacketLogger missing")
-        lines.append(fm.isExecutableFile(atPath: whisperCLIPath)
-                     ? "Whisper CLI: ready"
-                     : "Whisper CLI: missing")
+        lines.append(fm.isExecutableFile(atPath: hexCLIPath)
+                     ? "Hex CLI: ready (\(hexCLIPath))"
+                     : "Hex CLI: missing")
 
-        if fm.fileExists(atPath: whisperModelPath) {
-            let modelName = URL(fileURLWithPath: whisperModelPath).lastPathComponent
-            lines.append("Model: \(modelName)")
-            if modelName != "ggml-small.bin" {
-                lines.append("Accuracy: install ggml-small.bin; current model is lower quality")
-            }
+        if let hexModel {
+            lines.append("Hex model override: \(hexModel)")
         } else {
-            lines.append("Model: missing \(URL(fileURLWithPath: whisperModelPath).lastPathComponent)")
+            lines.append("Hex model: managed by Hex")
+        }
+        if let language {
+            lines.append("Hex language override: \(language)")
         }
 
         lines.append(Self.speexHeaderPath() != nil
@@ -350,17 +342,14 @@ final class RemoteDictationService {
         if !fm.isExecutableFile(atPath: packetLoggerPath) {
             return "PacketLogger CLI not found"
         }
-        if !fm.isExecutableFile(atPath: whisperCLIPath) {
-            return "Whisper CLI not found"
-        }
-        if !fm.fileExists(atPath: whisperModelPath) {
-            return "Whisper model not found: \(URL(fileURLWithPath: whisperModelPath).lastPathComponent)"
+        if !fm.isExecutableFile(atPath: hexCLIPath) {
+            return "Hex CLI not found"
         }
         return nil
     }
 
-    var preferredModelInstallHint: String {
-        "curl -L --fail https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-small.bin -o ~/.cache/whisper/ggml-small.bin"
+    var hexInstallHint: String {
+        "brew install --cask anomalyco/tap/hex (or https://anoma.ly/hex/)"
     }
 
     func ensureTriggeredCaptureReady() async throws {
@@ -446,8 +435,8 @@ final class RemoteDictationService {
         let projectRoot = self.projectRoot
         let extractorPath = self.extractorPath
         let decoderPath = self.decoderPath
-        let whisperCLIPath = self.whisperCLIPath
-        let whisperModelPath = self.whisperModelPath
+        let hexCLIPath = self.hexCLIPath
+        let hexModel = self.hexModel
         let language = self.language
 
         return try await Task.detached(priority: .userInitiated) {
@@ -457,8 +446,8 @@ final class RemoteDictationService {
                 projectRoot: projectRoot,
                 extractorPath: extractorPath,
                 decoderPath: decoderPath,
-                whisperCLIPath: whisperCLIPath,
-                whisperModelPath: whisperModelPath,
+                hexCLIPath: hexCLIPath,
+                hexModel: hexModel,
                 language: language
             )
         }.value
@@ -634,19 +623,23 @@ final class RemoteDictationService {
 
         let runID = UUID().uuidString
         let workDir = "/tmp/iremote-app-\(runID)"
-        let environment = [
-            "PATH=/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin",
+        var environmentPairs = [
+            "PATH=/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin",
             "PACKETLOGGER=\(Self.shQuote(packetLoggerPath))",
             "PACKETLOGGER_EXTRA_ARGS=-b",
             "DURATION=\(duration)",
             "RUN_ID=\(Self.shQuote(runID))",
             "WORK_DIR=\(Self.shQuote(workDir))",
             "INJECT=0",
-            "WHISPER_CLI=\(Self.shQuote(whisperCLIPath))",
-            "WHISPER_MODEL=\(Self.shQuote(whisperModelPath))",
-            "WHISPER_LANG=\(Self.shQuote(language))",
-            "WHISPER_EXTRA_ARGS=-ng",
-        ].joined(separator: " ")
+            "HEX_CLI=\(Self.shQuote(hexCLIPath))",
+        ]
+        if let hexModel {
+            environmentPairs.append("HEX_MODEL=\(Self.shQuote(hexModel))")
+        }
+        if let language {
+            environmentPairs.append("HEX_LANG=\(Self.shQuote(language))")
+        }
+        let environment = environmentPairs.joined(separator: " ")
         let command = "cd \(Self.shQuote(projectRoot)) && \(environment) \(Self.shQuote(scriptPath))"
 
         let output = try await Self.runWithAdministratorPrivileges(command)
@@ -686,6 +679,8 @@ final class RemoteDictationService {
         do {
             let result = try await transcribe(frames: frames, codec: codec)
             eventHandler?(.result(result))
+        } catch RemoteDictationServiceError.emptyTranscript(let message) {
+            eventHandler?(.noSpeech(message))
         } catch {
             eventHandler?(.failed(error.localizedDescription))
         }
@@ -695,8 +690,8 @@ final class RemoteDictationService {
     private func transcribe(frames: [Data], codec: RemoteVoiceCodec) async throws -> RemoteDictationResult {
         let projectRoot = self.projectRoot
         let decoderPath = codec == .speex ? self.speexDecoderPath : self.decoderPath
-        let whisperCLIPath = self.whisperCLIPath
-        let whisperModelPath = self.whisperModelPath
+        let hexCLIPath = self.hexCLIPath
+        let hexModel = self.hexModel
         let language = self.language
 
         return try await Task.detached(priority: .userInitiated) {
@@ -707,7 +702,7 @@ final class RemoteDictationService {
             let framesPath = "\(workDir)/remote-\(codec.rawValue).bin"
             let wavPath = "\(workDir)/remote-raw.wav"
             let processedWavPath = "\(workDir)/remote-voice.wav"
-            let whisperWavPath = "\(workDir)/remote-whisper.wav"
+            let fallbackWavPath = "\(workDir)/remote-fallback.wav"
             let transcriptPath = "\(workDir)/transcript.txt"
 
             try Self.writeLengthPrefixedFrames(frames, to: framesPath)
@@ -719,34 +714,26 @@ final class RemoteDictationService {
             }
             _ = try Self.runExecutable(decoderPath, arguments: [framesPath, wavPath])
 
-            let inputForWhisper = try Self.prepareAudioForWhisper(
+            let inputForHex = try Self.prepareAudioForTranscription(
                 rawWavPath: wavPath,
                 cleanedWavPath: processedWavPath,
-                fallbackWavPath: whisperWavPath
+                fallbackWavPath: fallbackWavPath
             )
 
-            let rawTranscript = try Self.runExecutable(
-                whisperCLIPath,
-                arguments: [
-                    "-m", whisperModelPath,
-                    "-f", inputForWhisper,
-                    "-l", language,
-                    "-t", "4",
-                    // GPU on (Metal): ~5x faster than CPU-only on Apple
-                    // Silicon for the small model. Do NOT pass -ng here.
-                    "-nt",
-                    "--no-prints",
-                    "--prompt", Self.punctuationPrompt,
-                ]
+            let rawTranscript = try Self.transcribeAudioWithHex(
+                hexCLIPath: hexCLIPath,
+                audioPath: inputForHex,
+                model: hexModel,
+                language: language
             )
             let cleaned = Self.cleanTranscript(rawTranscript)
             try cleaned.write(toFile: transcriptPath, atomically: true, encoding: .utf8)
             try? Self.publishLatestArtifacts(
                 projectRoot: projectRoot,
                 rawWavPath: wavPath,
-                processedWavPath: inputForWhisper == wavPath ? nil : inputForWhisper,
+                processedWavPath: inputForHex == wavPath ? nil : inputForHex,
                 transcriptPath: transcriptPath,
-                whisperModelPath: whisperModelPath,
+                hexModel: hexModel,
                 language: language,
                 voiceFrameCount: frames.count,
                 voiceCodec: codec
@@ -760,7 +747,7 @@ final class RemoteDictationService {
             return RemoteDictationResult(
                 transcript: cleaned,
                 wavPath: wavPath,
-                processedWavPath: inputForWhisper == wavPath ? nil : inputForWhisper,
+                processedWavPath: inputForHex == wavPath ? nil : inputForHex,
                 workDir: workDir,
                 rawOutput: rawTranscript,
                 voiceFrameCount: frames.count,
@@ -1135,16 +1122,16 @@ final class RemoteDictationService {
         projectRoot: String,
         extractorPath: String,
         decoderPath: String,
-        whisperCLIPath: String,
-        whisperModelPath: String,
-        language: String
+        hexCLIPath: String,
+        hexModel: String?,
+        language: String?
     ) throws -> RemoteDictationResult {
         let pklgPath = "\(workDir)/remote.pklg"
         let opusPath = "\(workDir)/remote-opus.bin"
         let rawHidPath = "\(workDir)/remote-hid.bin"
         let wavPath = "\(workDir)/remote-raw.wav"
         let processedWavPath = "\(workDir)/remote-voice.wav"
-        let whisperWavPath = "\(workDir)/remote-whisper.wav"
+        let fallbackWavPath = "\(workDir)/remote-fallback.wav"
         let transcriptPath = "\(workDir)/transcript.txt"
         let packetLoggerLog = Self.readTextIfExists("\(workDir)/packetlogger.log")
 
@@ -1162,34 +1149,26 @@ final class RemoteDictationService {
         }
 
         _ = try runExecutable(decoderPath, arguments: [opusPath, wavPath])
-        let inputForWhisper = try prepareAudioForWhisper(
+        let inputForHex = try prepareAudioForTranscription(
             rawWavPath: wavPath,
             cleanedWavPath: processedWavPath,
-            fallbackWavPath: whisperWavPath
+            fallbackWavPath: fallbackWavPath
         )
 
-        let rawTranscript = try runExecutable(
-            whisperCLIPath,
-            arguments: [
-                "-m", whisperModelPath,
-                "-f", inputForWhisper,
-                "-l", language,
-                "-t", "4",
-                // GPU on (Metal): ~5x faster than CPU-only on Apple
-                // Silicon for the small model. Do NOT pass -ng here.
-                "-nt",
-                "--no-prints",
-                "--prompt", Self.punctuationPrompt,
-            ]
+        let rawTranscript = try transcribeAudioWithHex(
+            hexCLIPath: hexCLIPath,
+            audioPath: inputForHex,
+            model: hexModel,
+            language: language
         )
         let cleaned = cleanTranscript(rawTranscript)
         try cleaned.write(toFile: transcriptPath, atomically: true, encoding: .utf8)
         try? publishLatestArtifacts(
             projectRoot: projectRoot,
             rawWavPath: wavPath,
-            processedWavPath: inputForWhisper == wavPath ? nil : inputForWhisper,
+            processedWavPath: inputForHex == wavPath ? nil : inputForHex,
             transcriptPath: transcriptPath,
-            whisperModelPath: whisperModelPath,
+            hexModel: hexModel,
             language: language,
             voiceFrameCount: 0,
             voiceCodec: .opus
@@ -1200,7 +1179,7 @@ final class RemoteDictationService {
         return RemoteDictationResult(
             transcript: cleaned,
             wavPath: wavPath,
-            processedWavPath: inputForWhisper == wavPath ? nil : inputForWhisper,
+            processedWavPath: inputForHex == wavPath ? nil : inputForHex,
             workDir: workDir,
             rawOutput: rawTranscript,
             voiceFrameCount: 0,
@@ -1208,13 +1187,47 @@ final class RemoteDictationService {
         )
     }
 
+    /// Transcribes `audioPath` using `hex transcribe`.
+    /// Exit code 4 means Hex detected no speech / empty audio, which maps to
+    /// `.emptyTranscript` so the caller can return smoothly to listening.
+    private nonisolated static func transcribeAudioWithHex(
+        hexCLIPath: String,
+        audioPath: String,
+        model: String?,
+        language: String?
+    ) throws -> String {
+        var arguments = ["transcribe"]
+        if let model, !model.isEmpty {
+            arguments += ["--model", model]
+        }
+        if let language, !language.isEmpty {
+            arguments += ["--language", language]
+        }
+        arguments.append(audioPath)
+
+        let result = try runExecutableResult(hexCLIPath, arguments: arguments)
+        if result.status == 0 {
+            return result.stdout
+        }
+
+        let detail = [result.stdout, result.stderr]
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+            .joined(separator: "\n")
+
+        if result.status == 4 {
+            throw RemoteDictationServiceError.emptyTranscript(detail.isEmpty ? "No speech detected" : detail)
+        }
+        throw RemoteDictationServiceError.failed(detail.isEmpty ? "hex transcribe failed (exit \(result.status))" : detail)
+    }
+
     private nonisolated static func publishLatestArtifacts(
         projectRoot: String,
         rawWavPath: String,
         processedWavPath: String?,
         transcriptPath: String,
-        whisperModelPath: String,
-        language: String,
+        hexModel: String?,
+        language: String?,
         voiceFrameCount: Int,
         voiceCodec: RemoteVoiceCodec
     ) throws {
@@ -1237,9 +1250,9 @@ final class RemoteDictationService {
         try replaceCopy(from: transcriptPath, to: "transcript.txt")
 
         let modelInfo = [
-            "model=\(whisperModelPath)",
-            "model_name=\(URL(fileURLWithPath: whisperModelPath).lastPathComponent)",
-            "language=\(language)",
+            "engine=hex",
+            "model=\(hexModel ?? "hex-default")",
+            "language=\(language ?? "hex-default")",
             "raw=\(rawWavPath)",
             "voice=\(processedWavPath ?? rawWavPath)",
             "voice_filter=\(Self.voiceProcessingFilter())",
@@ -1262,13 +1275,13 @@ final class RemoteDictationService {
         ].joined(separator: ",")
     }
 
-    private nonisolated static func prepareAudioForWhisper(
+    private nonisolated static func prepareAudioForTranscription(
         rawWavPath: String,
         cleanedWavPath: String,
         fallbackWavPath: String
     ) throws -> String {
-        let ffmpeg = "/opt/homebrew/bin/ffmpeg"
-        guard FileManager.default.isExecutableFile(atPath: ffmpeg) else {
+        let ffmpegCandidates = ["/opt/homebrew/bin/ffmpeg", "/usr/local/bin/ffmpeg"]
+        guard let ffmpeg = ffmpegCandidates.first(where: { FileManager.default.isExecutableFile(atPath: $0) }) else {
             return rawWavPath
         }
 
@@ -1587,20 +1600,17 @@ final class RemoteDictationService {
         return false
     }
 
-    private nonisolated static func defaultWhisperModelPath() -> String {
-        let cache = NSString("~/.cache/whisper").expandingTildeInPath
-        return URL(fileURLWithPath: cache).appendingPathComponent("ggml-small.bin").path
-    }
-
-    private nonisolated static func isEnglishOnlyModel(_ path: String) -> Bool {
-        URL(fileURLWithPath: path).lastPathComponent.contains(".en.")
-    }
-
     private nonisolated static func shQuote(_ value: String) -> String {
         "'\(value.replacingOccurrences(of: "'", with: "'\\''"))'"
     }
 
     private nonisolated static func appleScriptString(_ value: String) -> String {
         "\"\(value.replacingOccurrences(of: "\\", with: "\\\\").replacingOccurrences(of: "\"", with: "\\\""))\""
+    }
+}
+
+private extension String {
+    var nonEmpty: String? {
+        isEmpty ? nil : self
     }
 }

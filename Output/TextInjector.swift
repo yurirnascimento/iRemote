@@ -27,6 +27,21 @@ final class TextInjector {
         _ = AXIsProcessTrustedWithOptions(opts)
     }
 
+    /// Presses and releases a single physical key (e.g. `0x00` = ANSI 'A').
+    @discardableResult
+    func pressKey(virtualKey: CGKeyCode, flags: CGEventFlags = []) -> Bool {
+        guard hasAccessibility(), let source else { return false }
+        guard
+            let down = CGEvent(keyboardEventSource: source, virtualKey: virtualKey, keyDown: true),
+            let up = CGEvent(keyboardEventSource: source, virtualKey: virtualKey, keyDown: false)
+        else { return false }
+        down.flags = flags
+        up.flags = flags
+        down.post(tap: .cgAnnotatedSessionEventTap)
+        up.post(tap: .cgAnnotatedSessionEventTap)
+        return true
+    }
+
     /// Inject `text` into the focused app. Clipboard paste is more reliable
     /// than synthetic Unicode key chunks.
     @discardableResult

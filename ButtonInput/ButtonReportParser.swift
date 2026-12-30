@@ -38,14 +38,17 @@ enum ButtonReportParser {
         // Standard HID Consumer Page usages most likely to appear from Siri Remote.
         // Some Apple-private mappings show up here too; unknowns get hex.
         switch usage {
+        case 0x0004: return "Search/Siri"
         case 0x0040: return "Menu"
+        case 0x0060: return "TV/Home"
+        case 0x0080: return "Touchpad Click"
         case 0x00B0: return "Play"
         case 0x00B1: return "Pause"
         case 0x00CD: return "Play/Pause"
         case 0x00E9: return "Volume +"
         case 0x00EA: return "Volume −"
-        // The 1st-gen remote's mic button can arrive as Voice Command
-        // instead of AC Search, depending on the macOS driver.
+        // The 1st-gen remote's mic button can arrive as Microphone (0x0004),
+        // Voice Command (0x00CF), or AC Search (0x0221), depending on macOS.
         case 0x00CF: return "Search/Siri"
         case 0x0221: return "Search/Siri"
         case 0x0223: return "Home"

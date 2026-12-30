@@ -7,14 +7,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var remote: RemoteDictationService?
     private var injector: TextInjector?
     private var hidManager: HIDManager?
-    private var trackpad: TrackpadDriver?
-    private var calibrationController: CalibrationWindowController?
-    private var modelManagerController: ModelManagerWindowController?
+    private var mediaKeyTap: MediaKeyTap?
+    private let mediaPlayback = MediaPlaybackController()
     private let profileMonitor = ProfileMonitor()
     private var lastUtteranceText: String = "—"
     private var totalUtterances: Int = 0
     private var injectResults = true
     private var listenerRunning = false
+    private var siriButtonHeld = false
+    private var touchpadClicked = false
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         let menuBar = MenuBarController()
@@ -30,11 +31,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         if let problem = remote.readinessProblem {
             menuBar.appendLog("Needs setup: \(problem)")
-            menuBar.appendLog("Small model: \(remote.preferredModelInstallHint)")
+            if !FileManager.default.isExecutableFile(atPath: remote.hexCLIPath) {
+                menuBar.appendLog("Install Hex: \(remote.hexInstallHint)")
+            }
             menuBar.setStatus(.problem)
         }
-
-        self.trackpad = TrackpadDriver()
 
         let injector = TextInjector()
         self.injector = injector
@@ -52,14 +53,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             diagnostics: { [weak self] in
                 self?.showDiagnostics()
             },
-            calibrateTouchpad: { [weak self] in
-                self?.showTouchpadCalibration()
-            },
-            resetCalibration: { [weak self] in
-                self?.resetTouchpadCalibration()
-            },
             manageModels: { [weak self] in
-                self?.showModelManager()
+                self?.openHexModels()
             },
             installProfile: { [weak self] in
                 self?.installBluetoothProfile()
@@ -115,6 +110,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         menuBar?.appendLog("Admin permission is only used if the helper is missing")
         profileMonitor.listenerIsActive = true
         startRemoteButtonDiagnostics()
+        ensureMediaKeyTapStarted(logIfUnavailable: true)
         remote.startContinuousListening { [weak self] event in
             // We're already on the main thread because RemoteDictationService
             // dispatches every callback via RunLoop.main.perform with all
@@ -130,11 +126,36 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     private func stopRemoteListener() {
         listenerRunning = false
+        siriButtonHeld = false
+        touchpadClicked = false
+        _ = mediaPlayback.resumeIfPaused(mediaKeyTap: mediaKeyTap)
+        stopMediaKeyTap()
+        hidManager?.stop()
+        hidManager = nil
         remote?.stopContinuousListening()
         menuBar?.setMode("Off")
         menuBar?.setStatus(.stopped)
         menuBar?.appendLog("Remote mic listener paused")
         profileMonitor.listenerIsActive = false
+    }
+
+    private func ensureMediaKeyTapStarted(logIfUnavailable: Bool = false) {
+        if let mediaKeyTap, mediaKeyTap.isRunning { return }
+        let tap = MediaKeyTap(
+            suppressedKeys: [.volumeUp, .volumeDown, .playPause],
+            onlySuppressWhenRemoteActive: true
+        )
+        if tap.start() {
+            mediaKeyTap = tap
+            menuBar?.appendLog("Media key block: on (Siri Remote only — Play/Pause, Volume +, Volume −)")
+        } else if logIfUnavailable {
+            menuBar?.appendLog("Media key block: waiting for Accessibility permission")
+        }
+    }
+
+    private func stopMediaKeyTap() {
+        mediaKeyTap?.stop()
+        mediaKeyTap = nil
     }
 
 
@@ -150,6 +171,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                         self?.handleHIDEvent(event)
                     }
                 }
+            }
+            manager.onMediaKeyStateChange = { [weak self] key, isDown in
+                self?.mediaKeyTap?.noteRemoteKey(key, isDown: isDown)
             }
             try manager.start()
             hidManager = manager
@@ -180,48 +204,74 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
-    private func handleRemoteButton(_ text: String) {
-        menuBar?.appendLog("Remote button: \(text)")
+    private enum RemoteButton: Hashable {
+        case menu
+        case tvHome
+        case volumeUp
+        case volumeDown
+        case playPause
+        case touchpadClick
+        case other(String)
 
-        // The buttons come through the macOS HID stack on this remote, the
-        // touchpad position does not (see handleTouchpadSample). MENU is
-        // read here too so it keeps working when PacketLogger can't see
-        // the remote, for example after the Bluetooth profile expires.
-        if text.hasPrefix("Menu ") {
-            // Toggle on a release that follows a press. While the remote
-            // reconnects it can replay a lone release, which would
-            // otherwise flip the menu an extra time.
-            if text.contains("↓") {
-                hidMenuDown = true
-            } else if hidMenuDown {
-                hidMenuDown = false
-                toggleMenu(from: .hid)
-            }
-            return
-        }
-        guard text.hasPrefix("Search/Siri") else { return }
-
-        if text.contains("↓") {
-            requestRemoteVoiceStream(trigger: "HID Siri")
-            let hasFrames = remote?.setRemoteMicButtonDown(true) ?? false
-            if listenerRunning || hasFrames {
-                menuBar?.setStatus(.recording)
-            }
-        } else if text.contains("↑") {
-            let hasFrames = remote?.setRemoteMicButtonDown(false) ?? false
-            if listenerRunning && !hasFrames {
-                menuBar?.setStatus(.listening)
+        var label: String {
+            switch self {
+            case .menu:          return "menu"
+            case .tvHome:        return "tvHome"
+            case .volumeUp:      return "volumeUp"
+            case .volumeDown:    return "volumeDown"
+            case .playPause:     return "playPause"
+            case .touchpadClick: return "touchpadClick"
+            case .other(let id): return id
             }
         }
     }
 
+    private enum ButtonSource: String { case hid, ble }
+
+    /// Deduplicates the same physical button press arriving from both HID and BLE
+    /// within a short window so each click only fires one keyboard event.
+    private var lastButtonTrigger: [RemoteButton: (source: ButtonSource, time: TimeInterval)] = [:]
+
+    /// ANSI virtual key code for the 'A' key on macOS.
+    private static let keyCodeA: CGKeyCode = 0x00
+
+    private func handleRemoteButton(_ text: String) {
+        menuBar?.appendLog("Remote button: \(text)")
+
+        if text.hasPrefix("Search/Siri") {
+            if text.contains("↓") {
+                handleSiriButtonDown(trigger: "HID Siri")
+            } else if text.contains("↑") {
+                handleSiriButtonUp()
+            }
+            return
+        }
+
+        guard text.contains("↓") else { return }
+        if let button = Self.parseHIDButton(text) {
+            handleOtherButtonPress(button, source: .hid)
+        }
+    }
+
+    private static func parseHIDButton(_ text: String) -> RemoteButton? {
+        if text.hasPrefix("Menu ") { return .menu }
+        if text.hasPrefix("TV/Home ") || text.hasPrefix("Home ") { return .tvHome }
+        if text.hasPrefix("Touchpad Click ") { return .touchpadClick }
+        if text.hasPrefix("Volume + ") { return .volumeUp }
+        if text.hasPrefix("Volume − ") { return .volumeDown }
+        if text.hasPrefix("Play/Pause ") || text.hasPrefix("Play ") || text.hasPrefix("Pause ") { return .playPause }
+        let trimmed = text.replacingOccurrences(of: " ↓", with: "").trimmingCharacters(in: .whitespaces)
+        return trimmed.isEmpty ? nil : .other(trimmed)
+    }
+
     /// Button bitmap decoded from BLE handle 0x0023 (2-byte reports).
-    /// Byte 1 of the report is a bitmap of which buttons are *currently*
-    /// held down: 0x20 is the MENU bit; 0x00 means "no buttons". Releases
-    /// of *any* button produce 0x00, so toggling on 0x00 alone would
-    /// (incorrectly) trigger on every button release. We track the last
-    /// non-zero press and act on the 0x00 release only if the MENU bit
-    /// was part of that press.
+    /// Byte 1 is a bitmap of currently held buttons on 1st-gen Siri Remotes:
+    ///   0x01 = TV/Home
+    ///   0x02 = Volume +
+    ///   0x04 = Volume −
+    ///   0x08 = Play/Pause
+    ///   0x10 = Siri/Mic
+    ///   0x20 = Menu
     private var lastBLEButtonPress: UInt8 = 0
 
     /// Siri/mic bit in the BLE button bitmap.
@@ -236,100 +286,115 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
-    private func handleRemoteBLEButton(code: UInt8) {
-        if code & Self.bleSiriBit != 0, lastBLEButtonPress & Self.bleSiriBit == 0 {
-            // The HID Siri edge normally gets here first; this covers
-            // remotes whose Siri key does not reach the HID stack.
-            requestRemoteVoiceStream(trigger: "BLE Siri")
+    private func handleSiriButtonDown(trigger: String) {
+        requestRemoteVoiceStream(trigger: trigger)
+        guard !siriButtonHeld else { return }
+        siriButtonHeld = true
+        if mediaPlayback.pauseIfPlaying(mediaKeyTap: mediaKeyTap) {
+            menuBar?.appendLog("Audio playing → paused while holding Siri/mic")
         }
-        if code == 0x00 {
-            let released = lastBLEButtonPress
-            lastBLEButtonPress = 0
-            // Strict equality — not a bitmask check. Other buttons emit
-            // their own non-zero codes and we must NOT treat their
-            // release as a MENU release just because some bit happens
-            // to alias 0x20. Touchpad clicks come through the touchpad
-            // sample stream (byte 1 = 0x80), not the button stream.
-            if released == 0x20 {
-                toggleMenu(from: .ble)
-            }
-        } else {
-            lastBLEButtonPress = code
-            menuBar?.appendLog(String(format: "Remote BLE button pressed: 0x%02X", code))
+        let hasFrames = remote?.setRemoteMicButtonDown(true) ?? false
+        if listenerRunning || hasFrames {
+            menuBar?.setStatus(.recording)
         }
     }
 
-    /// MENU reaches iRemote twice when PacketLogger is capturing: once from
-    /// the HID stack and once from the BLE button report. Once HID has
-    /// delivered a MENU press, it owns MENU and the BLE copy is ignored.
-    /// Before that, a press from the other source within 0.4 s is taken as
-    /// the same press. PacketLogger alone still works for a macOS that
-    /// doesn't report MENU through HID.
-    private enum MenuSource { case hid, ble }
-    private var hidDeliversMenu = false
-    private var hidMenuDown = false
-    private var lastMenuToggle: (source: MenuSource, time: TimeInterval)?
+    private func handleSiriButtonUp() {
+        guard siriButtonHeld else { return }
+        siriButtonHeld = false
+        if mediaPlayback.resumeIfPaused(mediaKeyTap: mediaKeyTap) {
+            menuBar?.appendLog("Audio resumed after releasing Siri/mic")
+        }
+        let hasFrames = remote?.setRemoteMicButtonDown(false) ?? false
+        if listenerRunning && !hasFrames {
+            menuBar?.setStatus(.listening)
+        }
+    }
 
-    private func toggleMenu(from source: MenuSource) {
+    private func handleRemoteBLEButton(code: UInt8) {
+        let previous = lastBLEButtonPress
+        let newlyPressed = code & ~previous
+        let newlyReleased = previous & ~code
+        lastBLEButtonPress = code
+
+        if newlyPressed & Self.bleSiriBit != 0 {
+            // The HID Siri edge normally gets here first; this covers
+            // remotes whose Siri key does not reach the HID stack.
+            handleSiriButtonDown(trigger: "BLE Siri")
+        }
+        if newlyReleased & Self.bleSiriBit != 0 {
+            handleSiriButtonUp()
+        }
+
+        // Mirror BLE media-key state into MediaKeyTap as a secondary signal
+        // alongside HID so remote-only suppression stays tightly synchronized.
+        let bleMediaMap: [(UInt8, MediaKeyTap.Key)] = [
+            (0x02, .volumeUp),
+            (0x04, .volumeDown),
+            (0x08, .playPause),
+        ]
+        for (bit, key) in bleMediaMap {
+            if newlyPressed & bit != 0 {
+                mediaKeyTap?.noteRemoteKey(key, isDown: true)
+            }
+            if newlyReleased & bit != 0 {
+                mediaKeyTap?.noteRemoteKey(key, isDown: false)
+            }
+        }
+
+        if code != 0x00 {
+            menuBar?.appendLog(String(format: "Remote BLE button pressed: 0x%02X", code))
+        }
+
+        let nonSiriPressed = newlyPressed & ~Self.bleSiriBit
+        guard nonSiriPressed != 0 else { return }
+
+        let bitMap: [(UInt8, RemoteButton)] = [
+            (0x01, .tvHome),
+            (0x02, .volumeUp),
+            (0x04, .volumeDown),
+            (0x08, .playPause),
+            (0x20, .menu),
+        ]
+        var remaining = nonSiriPressed
+        for (bit, button) in bitMap where (nonSiriPressed & bit) != 0 {
+            remaining &= ~bit
+            handleOtherButtonPress(button, source: .ble)
+        }
+        if remaining != 0 {
+            handleOtherButtonPress(.other(String(format: "ble-0x%02X", remaining)), source: .ble)
+        }
+    }
+
+    private func handleOtherButtonPress(_ button: RemoteButton, source: ButtonSource) {
         let now = ProcessInfo.processInfo.systemUptime
-        if source == .hid {
-            hidDeliversMenu = true
-        } else if hidDeliversMenu {
+        if let last = lastButtonTrigger[button], last.source != source, now - last.time < 0.25 {
             return
         }
-        if let last = lastMenuToggle, last.source != source, now - last.time < 0.4 {
-            return
+        lastButtonTrigger[button] = (source, now)
+
+        if injector?.hasAccessibility() == true {
+            ensureMediaKeyTapStarted()
+            if injector?.pressKey(virtualKey: Self.keyCodeA) == true {
+                menuBar?.appendLog("Button [\(button.label)] (\(source.rawValue)) → pressed key A")
+            } else {
+                menuBar?.appendLog("Button [\(button.label)] (\(source.rawValue)) → failed to press key A")
+            }
+        } else {
+            injector?.requestAccessibility()
+            menuBar?.appendLog("Button [\(button.label)] (\(source.rawValue)) → Accessibility permission needed to press key A")
         }
-        lastMenuToggle = (source, now)
-        menuBar?.toggleMenu()
     }
 
     private func handleTouchpadSample(_ sample: RemoteTouchpadSample) {
-        // While the calibration window is up, divert samples to it so
-        // the trackpad doesn't move the focus dot during recording.
-        if let cal = calibrationController, cal.isActive {
-            cal.handleSample(sample)
-            return
+        // Touchpad cursor movement is disabled; only use the physical
+        // clickpad edge as a customizable button.
+        if sample.isClicked && !touchpadClicked {
+            touchpadClicked = true
+            handleOtherButtonPress(.touchpadClick, source: .ble)
+        } else if !sample.isClicked && touchpadClicked {
+            touchpadClicked = false
         }
-        trackpad?.onSample(sample)
-    }
-
-    private func showTouchpadCalibration() {
-        if let existing = calibrationController, let win = existing.window, win.isVisible {
-            win.makeKeyAndOrderFront(nil)
-            NSApp.activate(ignoringOtherApps: true)
-            return
-        }
-
-        let controller = CalibrationWindowController()
-        calibrationController = controller
-        controller.onComplete = { [weak self] calibration in
-            guard let self else { return }
-            if let calibration {
-                self.trackpad?.applyCalibration(calibration)
-                self.menuBar?.appendLog("Touchpad calibration saved.")
-            } else {
-                self.menuBar?.appendLog("Touchpad calibration cancelled.")
-            }
-            // Clear the reference once the window closes so the next
-            // invocation starts a fresh flow.
-            DispatchQueue.main.async { [weak self] in
-                if self?.calibrationController === controller,
-                   self?.calibrationController?.window?.isVisible == false {
-                    self?.calibrationController = nil
-                }
-            }
-        }
-        controller.showWindow(nil)
-        controller.window?.center()
-        controller.window?.makeKeyAndOrderFront(nil)
-        NSApp.activate(ignoringOtherApps: true)
-    }
-
-    private func resetTouchpadCalibration() {
-        TouchpadCalibration.resetDefaults()
-        trackpad?.applyCalibration(.identity)
-        menuBar?.appendLog("Touchpad calibration reset to identity.")
     }
 
     /// Triggered from the menu's "Install Bluetooth Profile…" row
@@ -387,23 +452,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
-    private func showModelManager() {
-        if let existing = modelManagerController, let win = existing.window, win.isVisible {
-            win.makeKeyAndOrderFront(nil)
-            NSApp.activate(ignoringOtherApps: true)
-            return
+    private func openHexModels() {
+        guard let remote else { return }
+        Task { @MainActor [weak self] in
+            do {
+                try await remote.openHexModels()
+                self?.menuBar?.appendLog("Opened Hex model settings")
+            } catch {
+                self?.menuBar?.appendLog("Unable to open Hex models: \(error.localizedDescription)")
+                self?.menuBar?.appendLog("Install Hex: \(remote.hexInstallHint)")
+            }
         }
-
-        let controller = ModelManagerWindowController()
-        modelManagerController = controller
-        controller.onActiveModelChanged = { [weak self] filename in
-            self?.remote?.setActiveModel(filename: filename)
-            self?.menuBar?.appendLog("Whisper model switched to \(filename)")
-        }
-        controller.showWindow(nil)
-        controller.window?.center()
-        controller.window?.makeKeyAndOrderFront(nil)
-        NSApp.activate(ignoringOtherApps: true)
     }
 
     private func handleRemoteEvent(_ event: RemoteListenerEvent) {
@@ -429,6 +488,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         case .result(let result):
             handleRemoteResult(result)
+
+        case .noSpeech(let message):
+            menuBar?.appendLog("Remote mic: \(message)")
+            menuBar?.setStatus(listenerRunning ? .listening : .standby)
 
         case .failed(let message):
             listenerRunning = false
@@ -494,9 +557,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         menuBar?.appendLog("utterances: \(totalUtterances)")
         menuBar?.appendLog("last: \(lastUtteranceText)")
         remote?.readinessLines.forEach { menuBar?.appendLog($0) }
-        if let remote, URL(fileURLWithPath: remote.whisperModelPath).lastPathComponent != "ggml-small.bin" {
-            menuBar?.appendLog("Small model: \(remote.preferredModelInstallHint)")
-        }
         menuBar?.revealLogFile()
     }
 }

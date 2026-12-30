@@ -4,8 +4,8 @@ set -euo pipefail
 # One-shot Siri Remote dictation.
 #
 # Capture Remote mic audio with PacketLogger, decode the Remote Opus stream,
-# transcribe locally with whisper-cli, then optionally paste the text into the
-# currently focused app. This never uses the Mac microphone.
+# transcribe locally with Hex (`hex transcribe`), then optionally paste the text
+# into the currently focused app. This never uses the Mac microphone.
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 # Default to /Applications/; users on Apple Silicon typically drop
@@ -22,25 +22,24 @@ OPUS_BIN="$WORK_DIR/remote-opus.bin"
 RAW_HID_BIN="$WORK_DIR/remote-hid.bin"
 WAV="$WORK_DIR/remote.wav"
 VOICE_WAV="$WORK_DIR/remote-voice.wav"
-WAV_FOR_WHISPER="$WORK_DIR/remote-whisper.wav"
+WAV_FALLBACK="$WORK_DIR/remote-fallback.wav"
 TRANSCRIPT_RAW="$WORK_DIR/transcript.raw.txt"
-WHISPER_STDERR="$WORK_DIR/whisper.stderr.txt"
+HEX_STDERR="$WORK_DIR/hex.stderr.txt"
 SWIFT_CACHE="${SWIFT_CACHE:-/private/tmp/iremote-swift-cache}"
 EXTRACTOR="${EXTRACTOR:-/tmp/extract-remote-opus}"
 DECODER="${DECODER:-/tmp/decode-remote-opus}"
 FFMPEG="${FFMPEG:-/opt/homebrew/bin/ffmpeg}"
-WHISPER_CLI="${WHISPER_CLI:-/opt/homebrew/bin/whisper-cli}"
-if [[ -z "${WHISPER_MODEL:-}" ]]; then
-  WHISPER_MODEL="$HOME/.cache/whisper/ggml-small.bin"
+if [[ -z "${HEX_CLI:-}" ]]; then
+  for candidate in /opt/homebrew/bin/hex /usr/local/bin/hex "$HOME/.local/bin/hex" /Applications/Hex.app/Contents/MacOS/hex "$HOME/Applications/Hex.app/Contents/MacOS/hex"; do
+    if [[ -x "$candidate" ]]; then
+      HEX_CLI="$candidate"
+      break
+    fi
+  done
+  HEX_CLI="${HEX_CLI:-/Applications/Hex.app/Contents/MacOS/hex}"
 fi
-if [[ -z "${WHISPER_LANG:-}" ]]; then
-  if [[ "$WHISPER_MODEL" == *.en.bin ]]; then
-    WHISPER_LANG="en"
-  else
-    WHISPER_LANG="auto"
-  fi
-fi
-WHISPER_EXTRA_ARGS="${WHISPER_EXTRA_ARGS:--ng}"
+HEX_MODEL="${HEX_MODEL:-}"
+HEX_LANG="${HEX_LANG:-}"
 INJECT="${INJECT:-1}"
 INJECT_DELAY="${INJECT_DELAY:-3}"
 
@@ -48,8 +47,8 @@ if [[ ! -x "$PACKETLOGGER" ]]; then
   echo "PacketLogger CLI not found: $PACKETLOGGER" >&2
   exit 1
 fi
-if [[ ! -x "$WHISPER_CLI" || ! -f "$WHISPER_MODEL" ]]; then
-  echo "Missing whisper-cli or model: $WHISPER_CLI / $WHISPER_MODEL" >&2
+if [[ ! -x "$HEX_CLI" ]]; then
+  echo "Missing Hex CLI: $HEX_CLI (install with: brew install --cask anomalyco/tap/hex)" >&2
   exit 1
 fi
 
@@ -85,15 +84,23 @@ if [[ -x "$FFMPEG" ]]; then
   if "$FFMPEG" -y -hide_banner -loglevel error -i "$WAV" -af "adeclip=t=8,highpass=f=100:p=2,lowpass=f=7600:p=1,afftdn=nr=7:nf=-46:tn=1:rf=-32:ad=0.35:gs=6,speechnorm=p=0.88:e=1.2:c=1.6:r=0.0005:f=0.001:m=0.05,volume=2.4,alimiter=limit=0.92:attack=2:release=60,aresample=16000" -ac 1 -ar 16000 "$VOICE_WAV"; then
     transcribe_wav="$VOICE_WAV"
   else
-    "$FFMPEG" -y -hide_banner -loglevel error -i "$WAV" -af "highpass=f=80,alimiter=limit=0.96,aresample=16000" -ac 1 -ar 16000 "$WAV_FOR_WHISPER"
-    transcribe_wav="$WAV_FOR_WHISPER"
+    "$FFMPEG" -y -hide_banner -loglevel error -i "$WAV" -af "highpass=f=80,alimiter=limit=0.96,aresample=16000" -ac 1 -ar 16000 "$WAV_FALLBACK"
+    transcribe_wav="$WAV_FALLBACK"
   fi
 fi
 
-read -r -a whisper_extra_args <<< "$WHISPER_EXTRA_ARGS"
-if ! "$WHISPER_CLI" -m "$WHISPER_MODEL" -f "$transcribe_wav" -l "$WHISPER_LANG" -t 4 -nt --no-prints "${whisper_extra_args[@]}" >"$TRANSCRIPT_RAW" 2>"$WHISPER_STDERR"; then
-  echo "Whisper failed for $transcribe_wav" >&2
-  sed -n '1,120p' "$WHISPER_STDERR" >&2
+hex_args=(transcribe)
+if [[ -n "$HEX_MODEL" ]]; then
+  hex_args+=(--model "$HEX_MODEL")
+fi
+if [[ -n "$HEX_LANG" ]]; then
+  hex_args+=(--language "$HEX_LANG")
+fi
+hex_args+=("$transcribe_wav")
+
+if ! "$HEX_CLI" "${hex_args[@]}" >"$TRANSCRIPT_RAW" 2>"$HEX_STDERR"; then
+  echo "Hex transcription failed for $transcribe_wav" >&2
+  sed -n '1,120p' "$HEX_STDERR" >&2
   exit 1
 fi
 

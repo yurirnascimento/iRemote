@@ -412,10 +412,10 @@ final class MenuBarController: NSObject, NSMenuDelegate {
         diagItem.isEnabled = diagnosticsAction != nil
         menu.addItem(diagItem)
 
-        // Manage Whisper Models…
+        // Manage Hex Models…
         if let manage = manageModelsAction {
             let item = NSMenuItem(
-                title: "Manage Whisper Models…",
+                title: "Manage Hex Models…",
                 action: #selector(ClosureTarget.invoke),
                 keyEquivalent: ""
             )
